@@ -15,6 +15,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <functional>
+
 namespace
 {
 
@@ -80,6 +83,23 @@ bool libusbTransferStatusIsFatal(libusb_transfer_status error)
 		error == LIBUSB_TRANSFER_STALL ||
 		error == LIBUSB_TRANSFER_NO_DEVICE ||
 		error == LIBUSB_TRANSFER_OVERFLOW;
+}
+
+bool soundplaneIsAttached(libusb_context *context)
+{
+	libusb_device **devices;
+	const auto count = libusb_get_device_list(context, &devices);
+	if (count < 0) return false;
+	bool found = false;
+	for (ssize_t i = 0; i < count; i++)
+	{
+		libusb_device_descriptor descriptor;
+		found = found || (libusb_get_device_descriptor(devices[i], &descriptor) == 0 &&
+			descriptor.idVendor == kSoundplaneUSBVendor &&
+			descriptor.idProduct == kSoundplaneUSBProduct);
+	}
+	libusb_free_device_list(devices, 1);
+	return found;
 }
 
 } // anonymous namespace
@@ -233,7 +253,7 @@ bool LibusbSoundplaneDriver::processThreadWait(int ms) const
 
 bool LibusbSoundplaneDriver::processThreadOpenDevice(LibusbClaimedDevice &outDevice) const
 {
-	for (;;)
+	for (int attempt = 0;; attempt++)
 	{
 		libusb_device_handle* handle = libusb_open_device_with_vid_pid(
 			mLibusbContext, kSoundplaneUSBVendor, kSoundplaneUSBProduct);
@@ -242,6 +262,12 @@ bool LibusbSoundplaneDriver::processThreadOpenDevice(LibusbClaimedDevice &outDev
 		{
 			std::swap(result, outDevice);
 			return true;
+		}
+		// Report it once, on the second try: udev may still be setting the
+		// permissions of a device that was just plugged in.
+		if (attempt == 1 && soundplaneIsAttached(mLibusbContext))
+		{
+			mListener.onError(kDevUnableToOpenDevice, "(no permission, or in use by another program)");
 		}
 		if (!processThreadWait(1000))
 		{
@@ -497,7 +523,8 @@ void LibusbSoundplaneDriver::processThread()
 			{
 				mListener.onFrame(frame);
 			});
-		LibusbUnpacker unpacker(anomalyFilter);
+		// By reference: the unpacker has to see anomalyFilter.reset()
+		LibusbUnpacker unpacker(std::ref(anomalyFilter));
 
 		bool success =
 			processThreadOpenDevice(handle) &&
@@ -507,11 +534,21 @@ void LibusbSoundplaneDriver::processThread()
 			processThreadSetDeviceState(kDeviceConnected) &&
 			processThreadScheduleInitialTransfers(transfers);
 
-		if (!success) continue;
+		if (!success)
+		{
+			// Let transfers that were already submitted finish before the
+			// device is closed, then wait a little before trying again.
+			mUsbFailed = true;
+			while (mOutstandingTransfers != 0 && libusb_handle_events(mLibusbContext) == LIBUSB_SUCCESS) {}
+			if (processThreadSetDeviceState(kNoDevice)) processThreadWait(1000);
+			continue;
+		}
 
 		// FIXME: Handle debugger interruptions
 
 		mListener.onStartup();
+
+		auto lastLossReport = std::chrono::steady_clock::now();
 
 		/// Run the main event loop
 		while (!processThreadShouldStopTransfers() || mOutstandingTransfers != 0) {
@@ -526,6 +563,15 @@ void LibusbSoundplaneDriver::processThread()
 			{
 				// Wait for data to settle after setting carriers
 				anomalyFilter.reset();
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (now - lastLossReport >= std::chrono::seconds(1))
+			{
+				lastLossReport = now;
+				if (const unsigned lost = unpacker.takeLostFrames())
+				{
+					mListener.onError(kDevGapInSequence, ("(" + std::to_string(lost) + " frames lost)").c_str());
+				}
 			}
 		}
 

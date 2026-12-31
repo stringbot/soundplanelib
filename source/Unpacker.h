@@ -85,6 +85,14 @@ class Unpacker
 		std::array<float, SensorGeometry::elements> workingFrame;
 		rawPayloadsToFrame(p0.packedData, p1.packedData, workingFrame);
 		clearFrameEdges(workingFrame);
+
+		// Sequence number 0 is never used, so 65535 is followed by 1. Numbers
+		// that go backwards are a restarted stream, not lost frames.
+		const uint16_t seq = p0.seqNum;
+		const uint16_t lost = seq - mLastSeq - (seq < mLastSeq ? 2 : 1);
+		if (mLastSeq != 0 && lost < (1 << 15)) mLostFrames += lost;
+		mLastSeq = seq;
+
 		mGotFrame(workingFrame);
 	}
 
@@ -93,6 +101,16 @@ public:
 
 	Unpacker(GotFrameCallback gotFrame) :
 		mGotFrame(std::move(gotFrame)) {}
+
+	/**
+	 * Returns the number of frames lost since the last call.
+	 */
+	unsigned takeLostFrames()
+	{
+		const unsigned lost = mLostFrames;
+		mLostFrames = 0;
+		return lost;
+	}
 
 	/**
 	 * Feed the Unpacker with a number of packets. The Unpacker tolerates packet
@@ -205,4 +223,6 @@ private:
 
 	RingBuffer<Transfer, StoredTransfersPerEndpoint> mTransfers[Endpoints];
 	const GotFrameCallback mGotFrame;
+	uint16_t mLastSeq = 0;
+	unsigned mLostFrames = 0;
 };
