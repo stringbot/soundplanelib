@@ -25,6 +25,8 @@
 #endif
 const int kSoundplaneABuffersInFlight = SOUNDPLANE_BUFFERS_IN_FLIGHT;
 const int kSoundplaneANumIsochFrames = SOUNDPLANE_ISOCH_FRAMES;
+static_assert(kSoundplaneANumIsochFrames >= 1, "each transfer needs at least one packet");
+static_assert(kSoundplaneABuffersInFlight >= 2, "one transfer must stay queued while another is handled");
 const int kSoundplaneStartupFrames = 50;
 
 class LibusbSoundplaneDriver : public SoundplaneDriver
