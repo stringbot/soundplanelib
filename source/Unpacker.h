@@ -86,11 +86,11 @@ class Unpacker
 		rawPayloadsToFrame(p0.packedData, p1.packedData, workingFrame);
 		clearFrameEdges(workingFrame);
 
-		// Sequence number 0 is never used, so 65535 is followed by 1. Numbers
-		// that go backwards are a restarted stream, not lost frames.
+		// Packets numbered 0 are discarded, so 65535 is followed by 1. A jump of
+		// over 10 seconds is taken for a restarted stream, not lost frames.
 		const uint16_t seq = p0.seqNum;
 		const uint16_t lost = seq - mLastSeq - (seq < mLastSeq ? 2 : 1);
-		if (mLastSeq != 0 && lost < (1 << 15)) mLostFrames += lost;
+		if (mLastSeq != 0 && lost < 10000) mLostFrames += lost;
 		mLastSeq = seq;
 
 		mGotFrame(workingFrame);

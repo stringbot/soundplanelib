@@ -85,6 +85,12 @@ bool libusbTransferStatusIsFatal(libusb_transfer_status error)
 		error == LIBUSB_TRANSFER_OVERFLOW;
 }
 
+int handleEvents(libusb_context *context)
+{
+	const int status = libusb_handle_events(context);
+	return status == LIBUSB_ERROR_INTERRUPTED ? LIBUSB_SUCCESS : status;
+}
+
 bool soundplaneIsAttached(libusb_context *context)
 {
 	libusb_device **devices;
@@ -123,7 +129,10 @@ LibusbSoundplaneDriver::LibusbSoundplaneDriver(SoundplaneDriverListener &listene
 LibusbSoundplaneDriver::~LibusbSoundplaneDriver()
 {
 	// This causes getDeviceState to return kDeviceClosing
-	mQuitting.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(mMutex);
+		mQuitting.store(true, std::memory_order_release);
+	}
 	mCondition.notify_one();
 	mProcessThread.join();
 
@@ -247,13 +256,15 @@ libusb_error LibusbSoundplaneDriver::processThreadSendControl(
 bool LibusbSoundplaneDriver::processThreadWait(int ms) const
 {
 	std::unique_lock<std::mutex> lock(mMutex);
-	mCondition.wait_for(lock, std::chrono::milliseconds(ms));
-	return !mQuitting.load(std::memory_order_acquire);
+	return !mCondition.wait_for(lock, std::chrono::milliseconds(ms), [this] {
+		return mQuitting.load(std::memory_order_acquire);
+	});
 }
 
 bool LibusbSoundplaneDriver::processThreadOpenDevice(LibusbClaimedDevice &outDevice) const
 {
-	for (int attempt = 0;; attempt++)
+	int failuresWhileAttached = 0;
+	for (;;)
 	{
 		libusb_device_handle* handle = libusb_open_device_with_vid_pid(
 			mLibusbContext, kSoundplaneUSBVendor, kSoundplaneUSBProduct);
@@ -263,9 +274,10 @@ bool LibusbSoundplaneDriver::processThreadOpenDevice(LibusbClaimedDevice &outDev
 			std::swap(result, outDevice);
 			return true;
 		}
-		// Report it once, on the second try: udev may still be setting the
+		// Report it once, on the second failure: udev may still be setting the
 		// permissions of a device that was just plugged in.
-		if (attempt == 1 && soundplaneIsAttached(mLibusbContext))
+		failuresWhileAttached = soundplaneIsAttached(mLibusbContext) ? failuresWhileAttached + 1 : 0;
+		if (failuresWhileAttached == 2)
 		{
 			mListener.onError(kDevUnableToOpenDevice, "(no permission, or in use by another program)");
 		}
@@ -382,6 +394,13 @@ bool LibusbSoundplaneDriver::processThreadScheduleTransfer(Transfer &transfer)
 		return false;
 	}
 
+	// An empty packet leaves the buffer as it was: clear the old sequence
+	// numbers so that old frames aren't taken for new ones.
+	for (auto &packet : transfer.packets)
+	{
+		packet.seqNum = 0;
+	}
+
 	libusb_fill_iso_transfer(
 		transfer.transfer,
 		transfer.device,
@@ -434,6 +453,9 @@ void LibusbSoundplaneDriver::processThreadTransferCallbackStatic(struct libusb_t
 
 void LibusbSoundplaneDriver::processThreadTransferCallback(Transfer &transfer)
 {
+	// The connection is being given up: only let the transfers finish
+	if (mUsbFailed) return;
+
 	// Check if the transfer was successful
 	const auto status = transfer.transfer->status;
 	if (status != LIBUSB_TRANSFER_COMPLETED)
@@ -539,7 +561,11 @@ void LibusbSoundplaneDriver::processThread()
 			// Let transfers that were already submitted finish before the
 			// device is closed, then wait a little before trying again.
 			mUsbFailed = true;
-			while (mOutstandingTransfers != 0 && libusb_handle_events(mLibusbContext) == LIBUSB_SUCCESS) {}
+			while (mOutstandingTransfers != 0 && handleEvents(mLibusbContext) == LIBUSB_SUCCESS) {}
+			{
+				LibusbClaimedDevice closing;
+				std::swap(closing, handle);
+			}
 			if (processThreadSetDeviceState(kNoDevice)) processThreadWait(1000);
 			continue;
 		}
@@ -549,10 +575,17 @@ void LibusbSoundplaneDriver::processThread()
 		mListener.onStartup();
 
 		auto lastLossReport = std::chrono::steady_clock::now();
+		const auto reportLostFrames = [&]
+		{
+			if (const unsigned lost = unpacker.takeLostFrames())
+			{
+				mListener.onError(kDevGapInSequence, ("(" + std::to_string(lost) + " frames lost)").c_str());
+			}
+		};
 
 		/// Run the main event loop
 		while (!processThreadShouldStopTransfers() || mOutstandingTransfers != 0) {
-			int status = libusb_handle_events(mLibusbContext);
+			int status = handleEvents(mLibusbContext);
 			if (status != LIBUSB_SUCCESS)
 			{
 				mListener.onError(status, libusb_strerror((enum libusb_error)status));
@@ -568,12 +601,10 @@ void LibusbSoundplaneDriver::processThread()
 			if (now - lastLossReport >= std::chrono::seconds(1))
 			{
 				lastLossReport = now;
-				if (const unsigned lost = unpacker.takeLostFrames())
-				{
-					mListener.onError(kDevGapInSequence, ("(" + std::to_string(lost) + " frames lost)").c_str());
-				}
+				reportLostFrames();
 			}
 		}
+		reportLostFrames();
 
 		if (!processThreadSetDeviceState(kNoDevice)) continue;
 	}
