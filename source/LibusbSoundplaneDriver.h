@@ -17,8 +17,16 @@
 #include "SoundplaneModelA.h"
 #include "Unpacker.h"
 
-const int kSoundplaneABuffersInFlight = 4;
-const int kSoundplaneANumIsochFrames = 20;
+#ifndef SOUNDPLANE_BUFFERS_IN_FLIGHT
+#define SOUNDPLANE_BUFFERS_IN_FLIGHT 4
+#endif
+#ifndef SOUNDPLANE_ISOCH_FRAMES
+#define SOUNDPLANE_ISOCH_FRAMES 20
+#endif
+const int kSoundplaneABuffersInFlight = SOUNDPLANE_BUFFERS_IN_FLIGHT;
+const int kSoundplaneANumIsochFrames = SOUNDPLANE_ISOCH_FRAMES;
+static_assert(kSoundplaneANumIsochFrames >= 1, "each transfer needs at least one packet");
+static_assert(kSoundplaneABuffersInFlight >= 2, "one transfer must stay queued while another is handled");
 const int kSoundplaneStartupFrames = 50;
 
 class LibusbSoundplaneDriver : public SoundplaneDriver
